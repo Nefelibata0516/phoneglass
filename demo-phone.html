@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>phone stand-in</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b0b12;font-family:system-ui}
+  .bg{position:fixed;inset:0;background:
+      radial-gradient(40% 30% at 20% 20%, #ff2d55 0%, transparent 60%),
+      radial-gradient(45% 35% at 80% 30%, #0a84ff 0%, transparent 60%),
+      radial-gradient(50% 40% at 50% 85%, #30d158 0%, transparent 65%),
+      linear-gradient(160deg,#141428,#0a0a10);
+      filter:saturate(1.2);animation:drift 12s ease-in-out infinite alternate}
+  @keyframes drift{from{transform:scale(1.05) translate(-2%,-1%)}to{transform:scale(1.15) translate(2%,2%)}}
+  .phone{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;
+      align-items:center;gap:14px;color:#fff;text-shadow:0 2px 12px #000a}
+  .card{backdrop-filter:blur(18px);background:#ffffff1a;border:1px solid #ffffff33;
+      border-radius:22px;padding:26px 30px;text-align:center}
+  h1{font-size:26px;margin:0 0 6px}
+  p{margin:0;opacity:.85;font-size:14px}
+  .bar{position:absolute;left:0;right:0;bottom:0;height:54px;display:flex;align-items:center;
+      justify-content:center;gap:26px;font-size:20px;color:#fff;background:#0006}
+</style>
+<div class="bg"></div>
+<div class="phone">
+  <div class="card"><h1>📱 PHONE PREVIEW</h1><p>这是 scrcpy 窗口的替身，用于验证透视效果</p></div>
+</div>
+<div class="bar">🏠　🔍　➕　💬　👤</div>
