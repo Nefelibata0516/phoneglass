@@ -160,12 +160,53 @@ function Get-VisibleWindows {
     return $script:winCache
 }
 
-function Get-MainWindowOf([string]$name) {
+function Get-WinInfo([IntPtr]$h) {
+    $r = New-Object PG+RECT
+    if (-not [PG]::RectOf($h, [ref]$r)) { return $null }
+    $w = $r.R - $r.L; $ht = $r.B - $r.T
+    return [pscustomobject]@{
+        H = $h; Pid = [PG]::PidOf($h); Title = [PG]::Title($h)
+        L = $r.L; T = $r.T; W = $w; Ht = $ht
+    }
+}
+
+# 多开 VSCode 时不能只挑「面积最大的窗口」：两个窗口一样大时排序不稳定，
+# 会随机挑到被压在后面的那个，于是变透明的是后面那个，前面这个看起来毫无反应。
+# 优先级：前台窗口自己 → 上次选中的窗口 → z 序最靠上的窗口。
+function Get-TargetWindowOf([string]$name, [IntPtr]$prefer) {
+    $fgRoot = [PG]::GetAncestor([PG]::GetForegroundWindow(), [PG]::GA_ROOT)
+    if ($fgRoot -ne [IntPtr]::Zero) {
+        $p = Get-Process -Id ([PG]::PidOf($fgRoot)) -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -eq $name) {
+            $wi = Get-WinInfo $fgRoot
+            if ($wi -and $wi.W -gt 100 -and $wi.Ht -gt 60) { return $wi }
+        }
+    }
+    if ($prefer -ne [IntPtr]::Zero -and [PG]::IsWindow($prefer) -and [PG]::IsWindowVisible($prefer)) {
+        $p = Get-Process -Id ([PG]::PidOf($prefer)) -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -eq $name) {
+            $wi = Get-WinInfo $prefer
+            if ($wi -and $wi.W -gt 100 -and $wi.Ht -gt 60) { return $wi }
+        }
+    }
     $ids = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     if ($ids.Count -eq 0) { return $null }
     $cand = @(Get-VisibleWindows | Where-Object { $ids -contains $_.Pid })
     if ($cand.Count -eq 0) { return $null }
-    return ($cand | Sort-Object { $_.W * $_.Ht } -Descending | Select-Object -First 1)
+    return $cand[0]        # EnumWindows 的顺序就是 z 序 top -> bottom
+}
+
+function Get-AllWindowsOf([string]$name) {
+    $ids = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    if ($ids.Count -eq 0) { return @() }
+    return @(Get-VisibleWindows | Where-Object { $ids -contains $_.Pid })
+}
+
+# 背景窗口（scrcpy）用：进程下 z 序最靠上、尺寸正常的那个
+function Get-MainWindowOf([string]$name) {
+    $cand = @(Get-AllWindowsOf $name)
+    if ($cand.Count -eq 0) { return $null }
+    return $cand[0]
 }
 
 # -------------------------------------------------------------- 属性操作 ---
@@ -267,6 +308,29 @@ function Update-Aspect([double]$a, [string]$why) {
     Write-Log ("aspect {0:N2} -> {1:N2}  {2} ({3})" -f $old, $a, $(if ($a -ge 1.05) { '横屏' } else { '竖屏' }), $why)
     return $true
 }
+# 请旧实例退出：发一次本程序的退出热键 Ctrl+Alt+Q。
+# 这条路径的好处是不受权限限制——键盘热键由系统投递，即使旧实例是管理员权限，
+# 普通权限的我们发的按键也能触发它（Stop-Process / PostMessage 反而会被 UIPI 拦）。
+function Send-QuitHotkey {
+    try {
+        if (-not ('PGSendKey' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;using System.Runtime.InteropServices;
+public static class PGSendKey {
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte sc, uint f, IntPtr e);
+}
+'@
+        }
+        [PGSendKey]::keybd_event(0x11, 0, 0, [IntPtr]::Zero)     # Ctrl
+        [PGSendKey]::keybd_event(0x12, 0, 0, [IntPtr]::Zero)     # Alt
+        [PGSendKey]::keybd_event(0x51, 0, 0, [IntPtr]::Zero)     # Q
+        Start-Sleep -Milliseconds 60
+        [PGSendKey]::keybd_event(0x51, 0, 2, [IntPtr]::Zero)
+        [PGSendKey]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
+        [PGSendKey]::keybd_event(0x11, 0, 2, [IntPtr]::Zero)
+    } catch { }
+}
+
 # -------------------------------------------------------------- 停止旧实例 --
 function Stop-Previous {
     try {
@@ -274,7 +338,16 @@ function Stop-Previous {
             $old = (Get-Content -LiteralPath $script:PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
             if ($old) {
                 $p = Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue
-                if ($p -and $p.ProcessName -like 'powershell*') { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+                if ($p -and $p.ProcessName -like 'powershell*') {
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 300
+                    if (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) {
+                        # 大概率是管理员权限的旧实例，普通权限杀不掉 → 用热键请它自己退
+                        Write-Log "pid $($p.Id) 杀不掉（权限不足），改用退出热键"
+                        Send-QuitHotkey
+                        Start-Sleep -Milliseconds 800
+                    }
+                }
             }
             Remove-Item -LiteralPath $script:PidFile -ErrorAction SilentlyContinue
         }
@@ -285,19 +358,51 @@ function Stop-Previous {
 function Restore-All {
     Stop-Previous
     Start-Sleep -Milliseconds 250
-    $fg = Get-MainWindowOf $FgProcess
-    if ($fg) { Clear-Alpha $fg.H; Write-Log 'restored' }
+    $n = 0
+    foreach ($w in @(Get-AllWindowsOf $FgProcess)) { Clear-Alpha $w.H; $n++ }
+    Write-Log "restored $n window(s)"
     Write-Host '已还原：VSCode 恢复不透明。'
 }
 
 if ($Restore) { Restore-All; exit 0 }
 
 # 单实例
+# 注意：老实例如果是「以管理员身份」启动的，普通权限既 Stop-Process 不掉、
+# 也收不到我们发的消息（UIPI），只能靠系统热键让它自己退。所以这里先抢锁，
+# 抢不到就发一次 Ctrl+Alt+Q（本程序的退出热键）请它优雅退出，再抢第二次。
 $mutex = New-Object System.Threading.Mutex($false, 'Local\PhoneGlass_Daemon')
-if (-not $mutex.WaitOne(0)) {
-    Write-Host 'phoneglass 已在运行；如需重启用 stop-phoneglass.cmd 后再启动。'
-    Start-Sleep -Seconds 3
-    exit 0
+$got = $mutex.WaitOne(0)
+
+if (-not $got) {
+    Write-Log 'another instance is running; asking it to quit'
+    Write-Host '检测到已有实例，正在请它退出……'
+    Send-QuitHotkey
+    for ($i = 0; $i -lt 25 -and -not $got; $i++) {
+        Start-Sleep -Milliseconds 100
+        $got = $mutex.WaitOne(0)
+    }
+}
+
+if (-not $got) {
+    $old = ''
+    if (Test-Path -LiteralPath $script:PidFile) {
+        $old = (Get-Content -LiteralPath $script:PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    }
+    Write-Host ''
+    Write-Host '另一个 phoneglass 还在运行，而且没响应退出请求。'
+    if ($old) { Write-Host ("  旧实例 PID：{0}" -f $old) }
+    Write-Host ''
+    Write-Host '最常见的原因：上一次是用「管理员身份」打开的黑色窗口，'
+    Write-Host '普通权限既杀不掉它、也没法让它退出。'
+    Write-Host '解决办法二选一：'
+    Write-Host '  1) 关掉那个标题带「管理员:」的黑色 cmd 窗口（在任务栏里找一下）；'
+    Write-Host '  2) 用管理员身份运行 stop-phoneglass.cmd。'
+    Write-Host ''
+    Write-Host '然后重新双击 phoneglass.cmd 即可。'
+    Write-Host ''
+    Write-Host '按任意键关闭本窗口……'
+    try { [void]$Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown') } catch { Start-Sleep -Seconds 15 }
+    exit 1
 }
 Stop-Previous
 
@@ -463,13 +568,13 @@ try {
             }
             if ($quit) { break }
 
-            # ---- 前景窗口
-            if ($fgH -eq [IntPtr]::Zero -or -not [PG]::IsWindow($fgH)) {
-                $fg = Get-MainWindowOf $FgProcess
-                if ($fg) {
-                    $fgH = $fg.H
-                    Write-Log ("fg -> 0x{0:X} '{1}' {2}x{3}" -f $fgH.ToInt64(), $fg.Title, $fg.W, $fg.Ht)
-                }
+            # ---- 前景窗口：跟着用户真正在用的那个 VSCode（多开时尤其重要）
+            $fg = Get-TargetWindowOf $FgProcess $fgH
+            if ($fg -and $fg.H -ne $fgH) {
+                if ($fgH -ne [IntPtr]::Zero -and [PG]::IsWindow($fgH)) { Clear-Alpha $fgH }
+                $fgH = $fg.H
+                $lastFgKey = ''; $lastBgKey = ''; $lastMatteKey = ''; $lastTouchKey = ''
+                Write-Log ("fg -> 0x{0:X} '{1}' {2}x{3}" -f $fgH.ToInt64(), $fg.Title, $fg.W, $fg.Ht)
             }
             $fgr = New-Object PG+RECT
             $fgOk = ($fgH -ne [IntPtr]::Zero) -and [PG]::IsWindow($fgH) -and
