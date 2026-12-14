@@ -16,9 +16,16 @@
     phoneglass.cmd -Alpha 210 -Layout Full    铺满 + 更透
     phoneglass.cmd -Restore                   还原（撤销透明、关掉衬底）
 
+  横屏：手机转成横屏后，投屏窗口会自动变成「中间靠下」的横条
+    phoneglass.cmd -LandscapeScale 0.55    横条更窄（占 VSCode 宽度的比例）
+    phoneglass.cmd -LandscapeAnchor 0.5    横条竖直居中（0=贴顶 1=贴底）
+    phoneglass.cmd -PhoneOffsetY -40       整体上移 40px
+
   热键：
     Ctrl+Alt+↑ / ↓   透明度 ±10
     Ctrl+Alt+0       透明 / 不透明 切换
+    Ctrl+Alt+T       手机提到最前 / 沉回底层
+    Ctrl+Alt+P       触控穿透开 / 关
     Ctrl+Alt+Q       退出并还原
 #>
 param(
@@ -27,13 +34,18 @@ param(
     [string]$BgProcess = 'scrcpy',     # 背景（手机投屏）进程名
     [ValidateSet('Right', 'Center', 'Left', 'Full')]
     [string]$Layout = 'Center',        # Center=居中竖条  Right/Left=贴边  Full=铺满
-    [double]$PhoneAspect = 0.46,       # 竖条宽/高，约 9:20 竖屏手机
-    [double]$PhoneScale = 1.0,         # 竖条高度占 VSCode 窗口高度的比例
-    [double]$PhoneOffsetX = 0,         # 竖条水平微调（像素，正=右移）
+    [double]$PhoneAspect = 0.46,       # 竖屏初始宽/高（运行中以投屏窗口实际比例为准）
+    [double]$PhoneScale = 1.0,         # 竖屏：竖条高度占 VSCode 高度的比例
+    [double]$LandscapeScale = 0.62,    # 横屏：宽度占 VSCode 宽度的比例
+    [double]$LandscapeAnchor = 0.62,   # 横屏：竖直位置 0=贴顶 0.5=居中 1=贴底，默认偏下
+    [double]$PhoneOffsetX = 0,         # 水平微调（像素，正=右移）
+    [double]$PhoneOffsetY = 0,         # 竖直微调（像素，正=下移）
     [switch]$NoMatte,                  # 不加黑色衬底（桌面会一起透出来）
     [switch]$NoTouch,                  # 关闭「鼠标穿透操作手机」的触控层
     [switch]$Restore,                  # 只做还原
     [int]$Interval = 150,              # 轮询间隔（毫秒）
+    [string]$AdbPath = '',            # adb.exe 路径，留空自动在 scrcpy 目录里找
+    [switch]$NoAdb,                   # 不靠 adb 探测转屏，只看窗口比例变化
     [switch]$NoHotkeys,
     [switch]$Quiet
 )
@@ -182,24 +194,79 @@ function Get-BgRect($fg) {
         $h = [Math]::Min($fg.Ht, $scr.Height)
         return @($x, $y, $w, $h)
     }
-    # 竖条：高度可缩放，宽度按手机比例算，然后 Left/Center/Right 定位
-    $h = [int]([Math]::Min($fg.Ht, $scr.Height) * $PhoneScale)
-    if ($h -lt 120) { $h = [int][Math]::Min($fg.Ht, $scr.Height) }
-    $w = [Math]::Max(80, [int]($h * $PhoneAspect))
-    $y = $fg.T + [int](($fg.Ht - $h) / 2)
+    # 竖屏：高度主导（可缩放），宽度按手机比例算
+    # 横屏：宽度主导，高度由手机比例反推，竖直位置偏下
+    $vw = [Math]::Min($fg.W, $scr.Width)
+    $vh = [Math]::Min($fg.Ht, $scr.Height)
+    $aspect = $script:DeviceAspect
+    if ($aspect -le 0) { $aspect = 0.46 }
+    if ($aspect -ge 1.05) {
+        $w = [int]($vw * $LandscapeScale)
+        if ($w -lt 240) { $w = $vw }
+        $h = [int]($w / $aspect)
+        if ($h -gt $vh) { $h = $vh; $w = [int]($h * $aspect) }
+        if ($h -lt 60) { $h = 60; $w = [int]($h * $aspect) }
+        $y = $fg.T + [int](($fg.Ht - $h) * $LandscapeAnchor)
+    } else {
+        $h = [int]($vh * $PhoneScale)
+        if ($h -lt 120) { $h = $vh }
+        $w = [Math]::Max(80, [int]($h * $aspect))
+        $y = $fg.T + [int](($fg.Ht - $h) / 2)
+    }
     switch ($Layout) {
         'Left'   { $x = $fg.L }
         'Center' { $x = $fg.L + [int](($fg.W - $w) / 2) }
         default  { $x = $fg.L + $fg.W - $w }
     }
     $x = $x + [int]$PhoneOffsetX
+    $y = $y + [int]$PhoneOffsetY
     $maxX = $fg.L + $fg.W - $w
+    $maxY = $fg.T + $fg.Ht - $h
     if ($x -lt $fg.L) { $x = $fg.L }
     if ($x -gt $maxX) { $x = $maxX }
     if ($y -lt $fg.T) { $y = $fg.T }
+    if ($y -gt $maxY) { $y = $maxY }
     return @($x, $y, $w, $h)
 }
 
+# ------------------------------------------------------------------ 转屏探测 --
+# 手机转屏时 scrcpy 会把窗口改成新比例，但守护进程会把它摆成固定形状，
+# 所以主要靠 adb 读当前显示尺寸来判断横竖屏；读不到就退回「看窗口比例变化」。
+function Resolve-Adb {
+    if ($AdbPath -and (Test-Path -LiteralPath $AdbPath)) { return $AdbPath }
+    $pkg = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    if (Test-Path -LiteralPath $pkg) {
+        $f = Get-ChildItem -LiteralPath $pkg -Recurse -Filter 'adb.exe' -ErrorAction SilentlyContinue |
+             Select-Object -First 1 -ExpandProperty FullName
+        if ($f) { return $f }
+    }
+    $c = Get-Command 'adb.exe' -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return $null
+}
+
+function Get-DeviceAspect([string]$adb) {
+    if (-not $adb) { return 0 }
+    try {
+        $out = & $adb shell dumpsys window displays 2>$null
+        $m = ($out | Select-String -Pattern 'cur=(\d+)x(\d+)' | Select-Object -First 1)
+        if ($m) {
+            $w = [int]$m.Matches[0].Groups[1].Value
+            $h = [int]$m.Matches[0].Groups[2].Value
+            if ($w -gt 0 -and $h -gt 0) { return ($w / $h) }
+        }
+    } catch { }
+    return 0
+}
+
+function Update-Aspect([double]$a, [string]$why) {
+    if ($a -le 0 -or $script:DeviceAspect -le 0) { return $false }
+    if ([Math]::Abs($a - $script:DeviceAspect) / $script:DeviceAspect -le 0.06) { return $false }
+    $old = $script:DeviceAspect
+    $script:DeviceAspect = $a
+    Write-Log ("aspect {0:N2} -> {1:N2}  {2} ({3})" -f $old, $a, $(if ($a -ge 1.05) { '横屏' } else { '竖屏' }), $why)
+    return $true
+}
 # -------------------------------------------------------------- 停止旧实例 --
 function Stop-Previous {
     try {
@@ -334,6 +401,21 @@ if (-not $NoHotkeys) {
 
 # -------------------------------------------------------------------- 主循环 --
 $curAlpha     = [Math]::Min(255, [Math]::Max(60, $Alpha))
+$script:DeviceAspect = $PhoneAspect   # 手机宽/高，转屏时自动更新
+$script:AdbExe = ''
+$script:LastProbe = [datetime]::MinValue
+if (-not $NoAdb) {
+    $script:AdbExe = Resolve-Adb
+    if ($script:AdbExe) {
+        $a0 = Get-DeviceAspect $script:AdbExe
+        if ($a0 -gt 0) {
+            $script:DeviceAspect = $a0
+            Write-Log ("aspect init {0:N2}  {1}" -f $a0, $(if ($a0 -ge 1.05) { '横屏' } else { '竖屏' }))
+        }
+    } else {
+        Write-Log 'adb 未找到 -> 只靠窗口比例判断横竖屏'
+    }
+}
 $savedAlpha   = $curAlpha
 $toggledOff   = $false
 $fgH          = [IntPtr]::Zero
@@ -411,6 +493,21 @@ try {
             }
             $bgH = $bg.H
 
+            # ---- 屏幕方向：横竖屏自动切换
+            $aspectChanged = $false
+            if (-not $NoAdb -and $script:AdbExe -and ((Get-Date) - $script:LastProbe).TotalMilliseconds -ge 1000) {
+                $script:LastProbe = Get-Date
+                if (Update-Aspect (Get-DeviceAspect $script:AdbExe) 'adb') { $aspectChanged = $true }
+            }
+            $bgr = New-Object PG+RECT
+            if ([PG]::RectOf($bgH, [ref]$bgr)) {
+                $bw = $bgr.R - $bgr.L
+                $bh = $bgr.B - $bgr.T
+                if ($bw -gt 80 -and $bh -gt 80) {
+                    if (Update-Aspect ($bw / $bh) 'window') { $aspectChanged = $true }
+                }
+            }
+            if ($aspectChanged) { $lastBgKey = ''; $lastMatteKey = ''; $lastTouchKey = '' }
             $fgKey = "$($fgWin.L),$($fgWin.T),$($fgWin.W),$($fgWin.Ht)"
             $wanted = Get-BgRect $fgWin
             $bgKey = "$($wanted[0]),$($wanted[1]),$($wanted[2]),$($wanted[3]),$($bgH.ToInt64())"
