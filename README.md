@@ -48,6 +48,8 @@
 | --- | --- |
 | `Ctrl+Alt+↑` / `↓` | 透明度 +10 / -10 |
 | `Ctrl+Alt+0` | 透明 / 不透明 切换 |
+| `Ctrl+Alt+T` | 手机画面**提到前面** / 收回背景（想直接操作手机时用） |
+| `Ctrl+Alt+P` | 触控穿透开 / 关（默认开） |
 | `Ctrl+Alt+Q` | 退出并还原 |
 
 也可以带参数启动：
@@ -67,7 +69,23 @@ phoneglass.cmd -FgProcess Code -BgProcess scrcpy
 
 还原：双击 `stop-phoneglass.cmd`，或按 `Ctrl+Alt+Q`。
 
-## 三、参数说明
+## 三、直接在 VSCode 上划手机
+
+投屏窗口压在 VSCode 底下，本来点不到。守护进程在手机竖条的位置放了一块
+**alpha=3 的挡板窗口**（肉眼几乎看不见），它接住鼠标事件，再按「屏幕坐标 − 竖条原点」
+换算成投屏窗口的客户区坐标转发过去，所以：
+
+* **VSCode 前台时**，鼠标移到手机竖条上，光标就变成手机可点的样子，可以直接点按、拖拽、上下滑、滚轮；
+* 竖条以外的地方完全是 VSCode，照常写代码；
+* VSCode 一旦不是前台（切到浏览器等），挡板立刻收起，滚轮和点击完全不受影响。
+
+想临时把手机**整个提到前面**（比如要打字、长按、双指），按 `Ctrl+Alt+T`，投屏窗口会跳到
+VSCode 之上变成正常窗口，手机自己也能操作；再按一次收回背景。
+
+如果点按没反应，按 `Ctrl+Alt+T` 用上面的方式操作即可；触控转发依赖 scrcpy 接收窗口消息，
+个别版本/多显示器缩放下可能不灵，也可以 `phoneglass.cmd -NoTouch` 彻底关掉这层。
+
+## 四、参数说明
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
@@ -79,34 +97,38 @@ phoneglass.cmd -FgProcess Code -BgProcess scrcpy
 | `-FgProcess` | `Code` | 要变透明的进程名（改成 `WindowsTerminal` 之类也能用） |
 | `-BgProcess` | `scrcpy` | 当背景的进程名 |
 | `-NoMatte` | 关 | 不加黑色衬底 |
+| `-NoTouch` | 关 | 关掉手机竖条上的触控穿透 |
 | `-Interval` | `150` | 轮询间隔 ms |
 | `-Restore` | — | 只做还原 |
 
 推荐值：**200 左右**兼顾护眼和「看得出在动」。居中模式下手机正对着代码，想让字更清楚就把 alpha 抬到 215–230；想更明显地摸鱼就用 170–185。
 
-## 四、实现思路与踩过的坑
+## 五、实现思路与踩过的坑
 
 * **为什么不用 `vscode-transparency` 补丁？** 那是改 VSCode 的 dll/exe，每次自动更新就失效，还常报「安装似乎已损坏」。窗口 alpha 完全可以在外部做，升级不受影响。
 * **为什么必须加黑色衬底？** 只把 VSCode 变透明，透出来的是整个桌面（壁纸、图标、其他窗口），非常花。垫一层跟随 VSCode 矩形的纯黑窗口在底下，透出来的就只有手机画面 + 黑色。
-* **投屏窗口为什么点不到？** 它被加了 `WS_EX_NOACTIVATE` 并一直压在 VSCode 下面，所以不抢焦点、不挡鼠标。要看/操作手机，把 VSCode 最小化，或按 `Ctrl+Alt+0` 临时切回不透明。
+* **投屏窗口为什么点不到？** 它被加了 `WS_EX_NOACTIVATE` 并一直压在 VSCode 下面，所以不抢焦点。要操作手机就用第三节的触控穿透，或 `Ctrl+Alt+T` 把它提到前面。
+* **「局部穿透」是怎么做的？** Windows 没有窗口级的点击穿透，只能反过来：在竖条位置盖一块 alpha=3 的挡板，挡板接住点击后 `PostMessage` 转给投屏窗口。挡板自己带 `WS_EX_NOACTIVATE`，不会抢焦点；VSCode 不在前台时直接隐藏，避免影响别的程序。
 * **VSCode 是 Electron/Chromium**，整窗 alpha 由 DWM 在合成阶段完成，所以子窗口、视频、光标会一起变透明，不存在「只有背景透明、文字不透明」的取巧办法——也正因如此 alpha 不能太低。
 * **层级顺序是易错点**：把投屏窗口「沉底」后，必须立刻让黑色衬底重新垫到它下面，否则衬底会跑到手机上面，画面整块变黑。
 * **重复启动 scrcpy**：两个投屏窗口抢同一个视频端口，后起的会把前一个踢掉，表现为「画面时有时无」。`scrcpy-start.cmd` 已内置单实例检测。
 
-## 五、声音
+## 六、声音
 
-本项目只管画面，**不处理音频**。`scrcpy-start.cmd` 默认带 `--no-audio`，
-所以手机的声音仍然从手机自己发出（戴着耳机摸鱼时正好）。
+默认**把手机声音转发到电脑**（`--audio`），戴着电脑上的有线耳机就能听手机里的视频。
 
-确实想用电脑喇叭/耳机听手机声音的话，把 `scrcpy-start.cmd` 里的 `--no-audio`
-去掉，或用环境变量开关：
+* 手机连的蓝牙耳机想在手机侧出声，或者不想让电脑这边串音：
 
-```bat
-set PHONE_AUDIO=1
-scrcpy-start.cmd
-```
+  ```bat
+  set PHONE_AUDIO=0
+  scrcpy-start.cmd
+  ```
 
-## 六、常见问题
+* 电脑这边听不到：`scrcpy-start.cmd` 启动后的那个控制台窗口会打 `[i] screen-off=1  audio=1`，
+  再检查 Windows 的默认播放设备是不是你现在戴的那副耳机。
+* 投屏是从「媒体音量」抓的，手机静音/音量为 0 时电脑这边也没声音。
+
+## 七、常见问题
 
 **双击某个 .cmd 一闪而过 / 报「不是内部或外部命令」**
 
@@ -155,12 +177,30 @@ scrcpy-start.cmd
 `adb devices` 里是 `unauthorized` 就在手机上重新点授权；`offline` 就 `adb kill-server` 再来。
 scrcpy 自带 adb，和系统里别的 adb 冲突时先关掉别的。
 
+**手机竖条上点不动 / 没反应**
+
+1. 先看是不是 VSCode 在前台——挡板只在 VSCode 前台时存在。
+2. 按 `Ctrl+Alt+T` 把手机提到前面直接操作，这是最稳的兜底。
+3. 触控转发依赖 scrcpy 接收窗口消息，某些版本/多显示器缩放下不生效；可 `-NoTouch` 关掉这层。
+
+**改了 `phoneglass.ps1` 之后启动就报一堆语法错**
+
+这个脚本是 **UTF-8 带 BOM + CRLF** 的。用某些编辑器/VSCode 的「保存」保存成 LF 或无 BOM，
+PowerShell 5.1 解析脚本里的 here-string（内嵌 C# 那段）就会失败，报的却是「缺少右花括号」之类
+看起来跟 C# 无关的错误。改完执行一次：
+
+```powershell
+$p = "$PWD\phoneglass.ps1"
+$t = [IO.File]::ReadAllText($p)
+[IO.File]::WriteAllText($p, ($t -replace "`r`n","`n" -replace "`n","`r`n"), (New-Object Text.UTF8Encoding($true)))
+```
+
 **能不能开机自启？**
 
 把 `phoneglass.cmd` 的快捷方式丢进 `shell:startup`（`Win+R` 输 `shell:startup`）。
 投屏那条同理，但手机没插时会秒退，建议手动开。
 
-## 七、性能
+## 八、性能
 
 三层合成是 DWM 的活儿，几乎不吃 CPU；主要开销是 scrcpy 解码，`--max-size=1024 --max-fps=30`
 足够流畅。笔记本用电池时建议 `-Alpha 230` 或干脆关掉，投屏本身比透明化更耗电。

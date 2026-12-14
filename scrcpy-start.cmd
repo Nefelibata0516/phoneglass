@@ -40,10 +40,11 @@ if not errorlevel 1 (
 
 rem ---- optional switches (set them BEFORE running this file) ----
 rem   set PHONE_SCREEN_OFF=0   keep the phone screen ON (fixes most flicker)
-rem   set PHONE_AUDIO=1        forward phone audio to the PC (default off,
-rem                            so the phone keeps playing its own sound)
+rem   set PHONE_AUDIO=0        keep the sound on the phone itself
+rem                            (default 1 = forward phone audio to the PC,
+rem                             which is what you want with wired headphones)
 if not defined PHONE_SCREEN_OFF set "PHONE_SCREEN_OFF=1"
-if not defined PHONE_AUDIO set "PHONE_AUDIO=0"
+if not defined PHONE_AUDIO set "PHONE_AUDIO=1"
 
 set "OPT="
 if "!PHONE_SCREEN_OFF!"=="1" set "OPT=!OPT! --turn-screen-off"
@@ -57,7 +58,6 @@ rem --turn-screen-off  keep the phone screen off while mirroring (saves battery,
 rem                    but some phones (vivo/OPPO) re-light the panel and the
 rem                    mirror then flashes; set PHONE_SCREEN_OFF=0 to test)
 rem --stay-awake       keep the device from sleeping while mirroring
-rem --no-audio         do NOT forward phone audio to the PC (keeps the phone
-rem                    playing its own sound, and avoids echo loops)
+rem --no-audio         keep the sound on the phone (set PHONE_AUDIO=0)
 if errorlevel 1 pause
 endlocal

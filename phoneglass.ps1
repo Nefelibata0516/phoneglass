@@ -31,6 +31,7 @@ param(
     [double]$PhoneScale = 1.0,         # 竖条高度占 VSCode 窗口高度的比例
     [double]$PhoneOffsetX = 0,         # 竖条水平微调（像素，正=右移）
     [switch]$NoMatte,                  # 不加黑色衬底（桌面会一起透出来）
+    [switch]$NoTouch,                  # 关闭「鼠标穿透操作手机」的触控层
     [switch]$Restore,                  # 只做还原
     [int]$Interval = 150,              # 轮询间隔（毫秒）
     [switch]$NoHotkeys,
@@ -71,6 +72,15 @@ public static class PG {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    public const uint GA_ROOT = 2;
+    public const uint WM_MOUSEMOVE   = 0x0200;
+    public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP   = 0x0202;
+    public const uint WM_MOUSEWHEEL  = 0x020A;
+    public static readonly IntPtr HWND_TOP = IntPtr.Zero;
 
     public const int GWL_EXSTYLE      = -20;
     public const int WS_EX_LAYERED    = 0x00080000;
@@ -82,6 +92,7 @@ public static class PG {
     public const uint SWP_NOACTIVATE  = 0x0010;
     public const uint SWP_SHOWWINDOW  = 0x0040;
     public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
 
@@ -246,14 +257,77 @@ $mh = $form.Handle                  # 只创建 HWND，不激活；真正显示�
     ([PG]::SWP_NOMOVE -bor [PG]::SWP_NOSIZE -bor [PG]::SWP_NOACTIVATE))
 if (-not $NoMatte) { [void][PG]::ShowWindow($mh, 4) }   # SW_SHOWNOACTIVATE
 
+# ---------------------------------------- 触控层：隔着 VSCode 点/滑手机 ---
+# Windows 没有「窗口局部点击穿透」，所以反过来做：在手机竖条的位置压一块
+# 近乎全透明的挡板窗口（alpha=3/255，肉眼看不出来），鼠标事件被它接住后
+# 换算成投屏窗口客户区坐标，用 PostMessage 直接喂给 scrcpy。
+# 效果就是：鼠标落在手机区域 → 手机响应；落在别处 → 还是 VSCode。
+$script:TouchTarget = [IntPtr]::Zero
+$script:TouchOn     = (-not $NoTouch)
+$script:Pressed     = $false
+
+$shield = New-Object System.Windows.Forms.Form
+$shield.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$shield.ShowInTaskbar   = $false
+$shield.StartPosition   = [System.Windows.Forms.FormStartPosition]::Manual
+$shield.Text            = 'PhoneGlassTouch'
+$shield.BackColor       = [System.Drawing.Color]::Black
+$shield.Opacity         = 0.01
+$sh = $shield.Handle
+[PG]::AddExStyle($sh, [PG]::WS_EX_TOOLWINDOW)
+[PG]::AddExStyle($sh, [PG]::WS_EX_NOACTIVATE)
+if (-not [PG]::HasExStyle($sh, [PG]::WS_EX_LAYERED)) { [PG]::AddExStyle($sh, [PG]::WS_EX_LAYERED) }
+[void][PG]::SetLayeredWindowAttributes($sh, 0, 3, [PG]::LWA_ALPHA)
+
+function Send-Touch([uint32]$msg, [int]$x, [int]$y, [int]$buttons) {
+    if ($script:TouchTarget -eq [IntPtr]::Zero) { return }
+    if ($x -lt 0) { $x = 0 }; if ($y -lt 0) { $y = 0 }
+    $lp = [IntPtr](((($y -band 0xFFFF) -shl 16) -bor ($x -band 0xFFFF)))
+    [void][PG]::PostMessage($script:TouchTarget, $msg, [IntPtr]$buttons, $lp)
+}
+
+$shield.Add_MouseDown({
+    param($s, $e)
+    if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+    if ($script:TouchTarget -eq [IntPtr]::Zero) { Write-Log 'touch down but no target'; return }
+    $script:Pressed = ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left)
+    Send-Touch ([PG]::WM_MOUSEMOVE)   $e.X $e.Y 0
+    Send-Touch ([PG]::WM_LBUTTONDOWN) $e.X $e.Y 1
+})
+$shield.Add_MouseMove({
+    param($s, $e)
+    if (-not $script:Pressed) { return }
+    Send-Touch ([PG]::WM_MOUSEMOVE) $e.X $e.Y 1
+})
+$shield.Add_MouseUp({
+    param($s, $e)
+    if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+    Send-Touch ([PG]::WM_LBUTTONUP) $e.X $e.Y 0
+    $script:Pressed = $false
+})
+$shield.Add_MouseWheel({
+    param($s, $e)
+    if ($script:TouchTarget -eq [IntPtr]::Zero) { return }
+    $sp = $s.PointToScreen($e.Location)
+    $lp = [IntPtr](((($sp.Y -band 0xFFFF) -shl 16) -bor ($sp.X -band 0xFFFF)))
+    $wp = [IntPtr]([int]($e.Delta) -shl 16)
+    [void][PG]::PostMessage($script:TouchTarget, [PG]::WM_MOUSEWHEEL, $wp, $lp)
+})
+
+$lastTouchKey = ''
+$touchShown   = $false
+
 $script:ModAlt = 0x1; $script:ModCtrl = 0x2
 $script:VK_UP = 0x26; $script:VK_DOWN = 0x28; $script:VK_0 = 0x30; $script:VK_Q = 0x51
+$script:VK_T = 0x54; $script:VK_P = 0x50
 if (-not $NoHotkeys) {
     try {
         [void][PG]::RegisterHotKey($mh, 1, ($script:ModCtrl -bor $script:ModAlt), $script:VK_UP)
         [void][PG]::RegisterHotKey($mh, 2, ($script:ModCtrl -bor $script:ModAlt), $script:VK_DOWN)
         [void][PG]::RegisterHotKey($mh, 3, ($script:ModCtrl -bor $script:ModAlt), $script:VK_0)
         [void][PG]::RegisterHotKey($mh, 4, ($script:ModCtrl -bor $script:ModAlt), $script:VK_Q)
+        [void][PG]::RegisterHotKey($mh, 5, ($script:ModCtrl -bor $script:ModAlt), $script:VK_T)
+        [void][PG]::RegisterHotKey($mh, 6, ($script:ModCtrl -bor $script:ModAlt), $script:VK_P)
         Write-Log 'hotkeys registered'
     } catch { Write-Log "hotkeys failed: $_" }
 }
@@ -270,6 +344,7 @@ $lastMatteKey = ''
 $lastBottomPin = [datetime]::MinValue
 $appliedAlpha = -1
 $matteShown   = $false
+$bgFront      = $false        # $true = 手机窗口临时盖到 VSCode 上面（直接点/滑）
 $quit         = $false
 
 try {
@@ -289,7 +364,19 @@ try {
                         else { $savedAlpha = $curAlpha; $curAlpha = 255; $toggledOff = $true }
                     }
                     if ($k -eq 4) { $quit = $true }
-                    if ($k -ne 4) { Write-Log "hotkey $k -> alpha=$curAlpha" }
+                    if ($k -eq 5) {
+                        $bgFront = -not $bgFront
+                        $lastBgKey = ''; $lastMatteKey = ''
+                        if ($touchShown) { [void][PG]::ShowWindow($sh, 0); $touchShown = $false }
+                        $script:TouchTarget = [IntPtr]::Zero
+                        Write-Log ("hotkey 5 -> 手机窗口 {0}" -f $(if ($bgFront) { '提到最前（可直接操作）' } else { '沉回底层（穿透模式）' }))
+                    }
+                    if ($k -eq 6) {
+                        $script:TouchOn = -not $script:TouchOn
+                        if (-not $script:TouchOn) { [void][PG]::ShowWindow($sh, 0); $touchShown = $false; $script:TouchTarget = [IntPtr]::Zero }
+                        Write-Log ("hotkey 6 -> 触控穿透 {0}" -f $(if ($script:TouchOn) { 'ON' } else { 'OFF' }))
+                    }
+                    if ($k -ne 4 -and $k -le 4) { Write-Log "hotkey $k -> alpha=$curAlpha" }
                 }
             }
             if ($quit) { break }
@@ -328,10 +415,16 @@ try {
             $wanted = Get-BgRect $fgWin
             $bgKey = "$($wanted[0]),$($wanted[1]),$($wanted[2]),$($wanted[3]),$($bgH.ToInt64())"
 
-            # ---- 1. 投屏窗口先压到最底（位置/尺寸只在变化时设）
-            # 注意 SetWindowPos 的第二个参数 hWndInsertAfter 是“放到它下面”，
-            # 所以这里用 HWND_BOTTOM 直接把投屏窗口沉底，再由下一步把衬底放到它下面。
-            if ($bgKey -ne $lastBgKey) {
+            # ---- 1. 投屏窗口：平时沉底；交换模式下临时盖到 VSCode 上面
+            if ($bgFront) {
+                if ($bgKey -ne $lastBgKey) {
+                    [void][PG]::SetWindowPos($bgH, [PG]::HWND_TOP, $wanted[0], $wanted[1], $wanted[2], $wanted[3],
+                        ([PG]::SWP_NOACTIVATE -bor [PG]::SWP_SHOWWINDOW))
+                    if (-not [PG]::HasExStyle($bgH, [PG]::WS_EX_NOACTIVATE)) { [PG]::AddExStyle($bgH, [PG]::WS_EX_NOACTIVATE) }
+                    $lastBgKey = $bgKey
+                    Write-Log ("bg raised {0}" -f ($wanted -join ','))
+                }
+            } elseif ($bgKey -ne $lastBgKey) {
                 [void][PG]::SetWindowPos($bgH, [PG]::HWND_BOTTOM, $wanted[0], $wanted[1], $wanted[2], $wanted[3],
                     ([PG]::SWP_NOACTIVATE -bor [PG]::SWP_SHOWWINDOW))
                 if (-not [PG]::HasExStyle($bgH, [PG]::WS_EX_NOACTIVATE)) { [PG]::AddExStyle($bgH, [PG]::WS_EX_NOACTIVATE) }
@@ -350,7 +443,7 @@ try {
             }
 
             # ---- 2. 黑色衬底：放到投屏窗口下面，并铺满 VSCode 窗口
-            if (-not $NoMatte) {
+            if (-not $NoMatte -and -not $bgFront) {
                 $matteKey = "$($fgWin.L),$($fgWin.T),$($fgWin.W),$($fgWin.Ht),$($bgH.ToInt64()),$($mh.ToInt64())"
                 if ($matteKey -ne $lastMatteKey -or -not $matteShown) {
                     [void][PG]::SetWindowPos($mh, $bgH, $fgWin.L, $fgWin.T, $fgWin.W, $fgWin.Ht,
@@ -366,6 +459,27 @@ try {
                 $appliedAlpha = $curAlpha
                 $lastFgKey = $fgKey
             }
+
+            # ---- 4. 触控层：只在「VSCode 是前台 + 手机在底层」时压在手机竖条上
+            $shieldWanted = $false
+            if ($script:TouchOn -and (-not $bgFront) -and ($bgH -ne [IntPtr]::Zero)) {
+                $fgRoot = [PG]::GetAncestor([PG]::GetForegroundWindow(), [PG]::GA_ROOT)
+                if ($fgRoot -eq $fgH) { $shieldWanted = $true }
+            }
+            if ($shieldWanted) {
+                $script:TouchTarget = $bgH
+                $tkey = "$($wanted[0]),$($wanted[1]),$($wanted[2]),$($wanted[3])"
+                if ($tkey -ne $lastTouchKey -or -not $touchShown) {
+                    [void][PG]::SetWindowPos($sh, [PG]::HWND_TOPMOST, $wanted[0], $wanted[1], $wanted[2], $wanted[3],
+                        ([PG]::SWP_NOACTIVATE -bor [PG]::SWP_SHOWWINDOW))
+                    $lastTouchKey = $tkey
+                    $touchShown = $true
+                }
+            }
+            if (-not $shieldWanted) {
+                $script:TouchTarget = [IntPtr]::Zero
+                if ($touchShown) { [void][PG]::ShowWindow($sh, 0); $touchShown = $false }
+            }
         } catch {
             Write-Log "tick error: $_"
             $fgH = [IntPtr]::Zero; $lastBgKey = ''; $lastMatteKey = ''; $lastBottomPin = [datetime]::MinValue; $appliedAlpha = -1
@@ -376,6 +490,8 @@ try {
 finally {
     try { if ($fgH -ne [IntPtr]::Zero -and [PG]::IsWindow($fgH)) { Clear-Alpha $fgH } } catch { }
     try { [void][PG]::ShowWindow($mh, 0) } catch { }
+    try { [void][PG]::ShowWindow($sh, 0) } catch { }
+    try { $shield.Close(); $shield.Dispose() } catch { }
     try { $form.Close(); $form.Dispose() } catch { }
     try { $mutex.ReleaseMutex() } catch { }
     try { Remove-Item -LiteralPath $script:PidFile -ErrorAction SilentlyContinue } catch { }
