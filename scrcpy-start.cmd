@@ -48,7 +48,10 @@ if not defined PHONE_AUDIO set "PHONE_AUDIO=1"
 
 set "OPT="
 if "!PHONE_SCREEN_OFF!"=="1" set "OPT=!OPT! --turn-screen-off"
-if "!PHONE_AUDIO!"=="1" (set "OPT=!OPT! --audio") else (set "OPT=!OPT! --no-audio")
+rem scrcpy 2.0+ forwards audio by default; there is NO "--audio" flag
+rem (it is an ambiguous prefix of --audio-codec / --audio-source / ...),
+rem so only the opt-out needs to be passed.
+if not "!PHONE_AUDIO!"=="1" set "OPT=!OPT! --no-audio"
 
 echo [i] screen-off=!PHONE_SCREEN_OFF!  audio=!PHONE_AUDIO!
 
@@ -58,6 +61,7 @@ rem --turn-screen-off  keep the phone screen off while mirroring (saves battery,
 rem                    but some phones (vivo/OPPO) re-light the panel and the
 rem                    mirror then flashes; set PHONE_SCREEN_OFF=0 to test)
 rem --stay-awake       keep the device from sleeping while mirroring
-rem --no-audio         keep the sound on the phone (set PHONE_AUDIO=0)
+rem --no-audio         keep the sound on the phone (set PHONE_AUDIO=0);
+rem                    audio is forwarded to the PC by default otherwise
 if errorlevel 1 pause
 endlocal

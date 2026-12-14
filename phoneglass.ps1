@@ -425,7 +425,10 @@ try {
                     Write-Log ("bg raised {0}" -f ($wanted -join ','))
                 }
             } elseif ($bgKey -ne $lastBgKey) {
-                [void][PG]::SetWindowPos($bgH, [PG]::HWND_BOTTOM, $wanted[0], $wanted[1], $wanted[2], $wanted[3],
+                # 关键：插到「VSCode 正下方」，而不是整摞窗口的最底。
+                # 沉到最底的话，中间只要夹着别的窗口（浏览器、聊天窗、资源管理器），
+                # 透过半透明的 VSCode 看到的就是那个窗口，而不是黑衬底 + 手机。
+                [void][PG]::SetWindowPos($bgH, $fgH, $wanted[0], $wanted[1], $wanted[2], $wanted[3],
                     ([PG]::SWP_NOACTIVATE -bor [PG]::SWP_SHOWWINDOW))
                 if (-not [PG]::HasExStyle($bgH, [PG]::WS_EX_NOACTIVATE)) { [PG]::AddExStyle($bgH, [PG]::WS_EX_NOACTIVATE) }
                 $lastBgKey = $bgKey
@@ -433,10 +436,9 @@ try {
                 Write-Log ("bg placed {0}" -f ($wanted -join ','))
             } elseif (((Get-Date) - $lastBottomPin).TotalSeconds -ge 2) {
                 # 每 150ms 调一次 SetWindowPos 会让 SDL 窗口反复重排、偶发闪一下，
-                # 改成 2 秒兜底一次，足够保证它一直待在底层。
-                # 注意：沉底会把投屏窗口压到衬底“下面”，所以必须让衬底重新垫一次，
-                # 否则黑色衬底跑到投屏上面，手机就整个被黑块盖住了。
-                [void][PG]::SetWindowPos($bgH, [PG]::HWND_BOTTOM, 0, 0, 0, 0,
+                # 改成 2 秒兜底一次：把投屏窗口重新插回 VSCode 正下方，再让衬底垫一次，
+                # 防止别的窗口插到中间来。
+                [void][PG]::SetWindowPos($bgH, $fgH, 0, 0, 0, 0,
                     ([PG]::SWP_NOSIZE -bor [PG]::SWP_NOMOVE -bor [PG]::SWP_NOACTIVATE))
                 $lastBottomPin = Get-Date
                 $lastMatteKey = ''
