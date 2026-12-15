@@ -83,7 +83,7 @@ public static class PG {
     [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint k, byte a, uint f);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
@@ -489,18 +489,35 @@ $shield.Add_MouseWheel({
 $lastTouchKey = ''
 $touchShown   = $false
 
-$script:ModAlt = 0x1; $script:ModCtrl = 0x2
+$script:ModAlt = 0x1; $script:ModCtrl = 0x2; $script:ModShift = 0x4
 $script:VK_UP = 0x26; $script:VK_DOWN = 0x28; $script:VK_0 = 0x30; $script:VK_Q = 0x51
 $script:VK_T = 0x54; $script:VK_P = 0x50
 if (-not $NoHotkeys) {
     try {
-        [void][PG]::RegisterHotKey($mh, 1, ($script:ModCtrl -bor $script:ModAlt), $script:VK_UP)
-        [void][PG]::RegisterHotKey($mh, 2, ($script:ModCtrl -bor $script:ModAlt), $script:VK_DOWN)
-        [void][PG]::RegisterHotKey($mh, 3, ($script:ModCtrl -bor $script:ModAlt), $script:VK_0)
-        [void][PG]::RegisterHotKey($mh, 4, ($script:ModCtrl -bor $script:ModAlt), $script:VK_Q)
-        [void][PG]::RegisterHotKey($mh, 5, ($script:ModCtrl -bor $script:ModAlt), $script:VK_T)
-        [void][PG]::RegisterHotKey($mh, 6, ($script:ModCtrl -bor $script:ModAlt), $script:VK_P)
-        Write-Log 'hotkeys registered'
+        # 主键位 + 备用键位。备用键位是为了躲开「键盘钩子把 Ctrl+Alt+↑/↓ 吃掉」的程序
+        # （最常见的是 Intel 显卡的屏幕旋转热键——它能成功注册却收不到 WM_HOTKEY）。
+        # 每个都单独查返回值，注册失败的写进日志，不再假装成功。
+        $hotkeyDefs = @(
+            @{ Id = 1; Name = 'Ctrl+Alt+UP';        Mods = ($script:ModCtrl -bor $script:ModAlt);                Vk = $script:VK_UP },
+            @{ Id = 2; Name = 'Ctrl+Alt+DOWN';      Mods = ($script:ModCtrl -bor $script:ModAlt);                Vk = $script:VK_DOWN },
+            @{ Id = 3; Name = 'Ctrl+Alt+0';         Mods = ($script:ModCtrl -bor $script:ModAlt);                Vk = $script:VK_0 },
+            @{ Id = 4; Name = 'Ctrl+Alt+Q';         Mods = ($script:ModCtrl -bor $script:ModAlt);                Vk = $script:VK_Q },
+            @{ Id = 5; Name = 'Ctrl+Alt+T';         Mods = ($script:ModCtrl -bor $script:ModAlt);                Vk = $script:VK_T },
+            @{ Id = 6; Name = 'Ctrl+Alt+P';         Mods = ($script:ModCtrl -bor $script:ModAlt);                Vk = $script:VK_P },
+            @{ Id = 7; Name = 'Ctrl+Alt+Shift+UP';  Mods = ($script:ModCtrl -bor $script:ModAlt -bor $script:ModShift); Vk = $script:VK_UP },
+            @{ Id = 8; Name = 'Ctrl+Alt+Shift+DOWN';Mods = ($script:ModCtrl -bor $script:ModAlt -bor $script:ModShift); Vk = $script:VK_DOWN },
+            @{ Id = 9; Name = 'Ctrl+Alt+Shift+T';   Mods = ($script:ModCtrl -bor $script:ModAlt -bor $script:ModShift); Vk = $script:VK_T }
+        )
+        $okNames = @()
+        foreach ($d in $hotkeyDefs) {
+            $ok = [PG]::RegisterHotKey($mh, $d.Id, [uint32]$d.Mods, [uint32]$d.Vk)
+            if ($ok) { $okNames += $d.Name }
+            else {
+                $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                Write-Log ("hotkey {0} ({1}) 注册失败 err={2}（被别的程序占用）" -f $d.Id, $d.Name, $err)
+            }
+        }
+        Write-Log ("hotkeys registered: {0}" -f ($okNames -join ', '))
     } catch { Write-Log "hotkeys failed: $_" }
 }
 
@@ -544,14 +561,14 @@ try {
                 $k = [HotkeyForm]::Last
                 if ($k -ne 0) {
                     [HotkeyForm]::Last = 0
-                    if ($k -eq 1) { $curAlpha = [Math]::Min(255, $curAlpha + 10); $savedAlpha = $curAlpha; $toggledOff = $false }
-                    if ($k -eq 2) { $curAlpha = [Math]::Max(60,  $curAlpha - 10); $savedAlpha = $curAlpha; $toggledOff = $false }
+                    if ($k -eq 1 -or $k -eq 7) { $curAlpha = [Math]::Min(255, $curAlpha + 10); $savedAlpha = $curAlpha; $toggledOff = $false }
+                    if ($k -eq 2 -or $k -eq 8) { $curAlpha = [Math]::Max(60,  $curAlpha - 10); $savedAlpha = $curAlpha; $toggledOff = $false }
                     if ($k -eq 3) {
                         if ($toggledOff) { $curAlpha = $savedAlpha; $toggledOff = $false }
                         else { $savedAlpha = $curAlpha; $curAlpha = 255; $toggledOff = $true }
                     }
                     if ($k -eq 4) { $quit = $true }
-                    if ($k -eq 5) {
+                    if ($k -eq 5 -or $k -eq 9) {
                         $bgFront = -not $bgFront
                         $lastBgKey = ''; $lastMatteKey = ''
                         if ($touchShown) { [void][PG]::ShowWindow($sh, 0); $touchShown = $false }
@@ -564,6 +581,7 @@ try {
                         Write-Log ("hotkey 6 -> 触控穿透 {0}" -f $(if ($script:TouchOn) { 'ON' } else { 'OFF' }))
                     }
                     if ($k -ne 4 -and $k -le 4) { Write-Log "hotkey $k -> alpha=$curAlpha" }
+                    if ($k -eq 7 -or $k -eq 8) { Write-Log "hotkey $k -> alpha=$curAlpha" }
                 }
             }
             if ($quit) { break }
